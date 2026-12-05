@@ -1,0 +1,7 @@
+-r requirements-pipeline.txt
+
+# ── Training & Deep Learning ──────────────────────────────────────────────────
+tensorflow==2.22.0          # CPU-only wheel on Apple Silicon / Linux
+datasets==5.2.0
+matplotlib==3.11.2
+

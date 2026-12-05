@@ -1,5 +1,7 @@
 # ── Secrets ──────────────────────────────────────────────────────────────────
 .env
+.env.*
+!.env.example
 
 # ── Python ───────────────────────────────────────────────────────────────────
 __pycache__/
@@ -12,13 +14,15 @@ build/
 venv/
 env/
 
-# ── Model artifacts (large binary files — use Git LFS if sharing) ─────────────
+# ── Model artifacts ───────────────────────────────────────────────────────────
 models/*.keras
-models/*.pkl
-models/*.h5
+!models/*.pkl
+!models/*.npz
+!models/*.json
 !models/.gitkeep
 
 # ── Node / React ─────────────────────────────────────────────────────────────
+node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/.env.local
@@ -30,3 +34,4 @@ frontend/.env.local
 .vscode/
 .idea/
 *.swp
+
