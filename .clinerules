@@ -1,0 +1,12 @@
+# SentiPulse rules
+- Architecture and decisions live in /milestone.md. Read sections 2-3 before changing architecture.
+- Language: all code, comments, docstrings, logs, commit messages in English.
+- Python 3.10+, type hints, `from __future__ import annotations`.
+- Do NOT refactor outside the current task. Do NOT rename public functions/classes or change existing Pydantic fields in backend/core/schemas.py (additive changes only, and only when the task says so).
+- Never read, print or commit .env or secrets.
+- Text cleaning lives ONLY in backend/core/preprocessing.py. Never duplicate it.
+- No runtime downloads (nltk.download etc.) in backend/ code: it must work on a read-only serverless filesystem.
+- Runtime code (backend/, api/) must NOT import tensorflow. TensorFlow is allowed only in scripts/ for training/export.
+- Business timezone is Asia/Jakarta; store timestamps in UTC.
+- Never commit models/*.keras. Small artifacts (*.npz, *.pkl, metrics.json) are committed.
+- After changes, run the task's Definition of Done commands yourself and report results briefly. End with a changed-files summary (max 8 lines).

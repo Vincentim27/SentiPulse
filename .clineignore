@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.venv/
+node_modules/
+frontend/dist/
+__pycache__/
+models/*.keras
+models/*.pkl
+models/*.npz

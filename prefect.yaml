@@ -1,0 +1,65 @@
+# =============================================================================
+# prefect.yaml
+# =============================================================================
+# SentiPulse Prefect deployment configuration.
+# Defines the weekly cron schedule and work-pool settings.
+#
+# USAGE:
+#   prefect deploy --all          # deploy every definition in this file
+#   prefect deploy --name "SentiPulse Weekly"   # deploy just this one
+#
+# PREREQUISITES:
+#   prefect cloud login           # for Prefect Cloud
+#   # -- OR --
+#   prefect server start          # for a local Prefect server
+#
+#   prefect work-pool create default-agent-pool --type process
+#   prefect worker start --pool default-agent-pool
+# =============================================================================
+
+name: sentipulse
+prefect-version: "3.*"
+
+# ── Build & Push (no Docker required for a simple Python process worker) ──────
+build: null
+push: null
+
+# ── Pull step: how the worker fetches the code ────────────────────────────────
+pull:
+  - prefect.deployments.steps.set_working_directory:
+      directory: .   # run from repo root so all relative imports resolve
+
+# ── Deployments ───────────────────────────────────────────────────────────────
+deployments:
+  - name: SentiPulse Weekly
+    version: "1.0.0"
+    tags:
+      - sentipulse
+      - weekly
+      - nlp
+      - genai
+
+    description: >
+      End-to-end weekly SentiPulse pipeline — scrapes Reddit, runs ANN
+      sentiment inference, upserts to Supabase, and generates a Gemini
+      structured executive summary. Runs every Monday at 00:00 UTC.
+
+    entrypoint: backend/pipeline/weekly_pipeline.py:sentipulse_weekly_flow
+
+    # ── Cron schedule: every Monday at midnight UTC ───────────────────────────
+    schedules:
+      - cron: "0 0 * * 1"
+        timezone: "UTC"
+        active: true
+
+    # ── Default parameter overrides (can be changed per-run in the UI) ────────
+    parameters:
+      subreddits: null           # null → reads REDDIT_SUBREDDITS from .env
+      limit_per_sub: null        # null → reads REDDIT_POST_LIMIT from .env
+      source_channel_label: combined
+
+    # ── Work pool (process worker — no Docker needed) ─────────────────────────
+    work_pool:
+      name: default-agent-pool
+      work_queue_name: default
+      job_variables: {}

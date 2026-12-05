@@ -1,0 +1,38 @@
+# ── Core Python ──────────────────────────────────────────────────────────────
+python-dotenv==1.0.1
+
+# ── Data Extraction ───────────────────────────────────────────────────────────
+requests==2.32.3
+httpx==0.27.2
+beautifulsoup4==4.12.3
+# selenium==4.21.0  # Uncomment only if JS-rendered fallback is required
+
+# ── Data Processing & NLP ─────────────────────────────────────────────────────
+pandas==2.2.2
+numpy==1.26.4
+nltk==3.8.1
+scikit-learn==1.5.1
+joblib==1.4.2
+
+# ── Deep Learning (ANN) ───────────────────────────────────────────────────────
+tensorflow==2.16.1          # includes Keras 3; CPU-only wheel on Apple Silicon
+# tensorflow-macos==2.16.1  # Uncomment instead on Apple Silicon Macs
+# tensorflow-metal==1.1.0   # Uncomment for GPU acceleration on Apple Silicon
+
+# ── GenAI / Gemini ────────────────────────────────────────────────────────────
+google-genai==0.8.0
+pydantic==2.7.4
+
+# ── Workflow Orchestration ────────────────────────────────────────────────────
+prefect==3.0.4
+
+# ── Database (Supabase) ───────────────────────────────────────────────────────
+supabase==2.5.3
+
+# ── API Backend ───────────────────────────────────────────────────────────────
+fastapi==0.111.1
+uvicorn[standard]==0.30.1
+python-multipart==0.0.9
+
+# ── Dev / Utilities ───────────────────────────────────────────────────────────
+tqdm==4.66.4
