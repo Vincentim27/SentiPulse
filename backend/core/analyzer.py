@@ -49,41 +49,12 @@ from backend.core.config import (  # noqa: E402
     LABEL_ENCODER_PATH,
     TFIDF_VECTORIZER_PATH,
 )
+from backend.core.preprocessing import clean_text  # noqa: E402
 from backend.core.schemas import (  # noqa: E402
     NegativeCritique,
     PredictionResult,
     SentimentSummary,
 )
-
-# ── Text cleaning (reuse the same pipeline as train_ann.py) ──────────────────
-# Import directly so this module has no circular dependency on the script
-import re
-import nltk
-from nltk.corpus import stopwords
-
-for _res in ("stopwords", "punkt", "punkt_tab"):
-    nltk.download(_res, quiet=True)
-
-_STOP_WORDS = set(stopwords.words("english"))
-_URL_RE = re.compile(r"https?://\S+|www\.\S+")
-_HTML_RE = re.compile(r"<[^>]+>")
-_MENTION_RE = re.compile(r"@\w+")
-_SUBREDDIT_RE = re.compile(r"r/\w+|u/\w+")
-_SPECIAL_RE = re.compile(r"[^a-zA-Z\s]")
-_WHITESPACE_RE = re.compile(r"\s{2,}")
-
-
-def _clean(text: str) -> str:
-    """Identical preprocessing used at training time — must stay in sync."""
-    text = text.lower()
-    text = _URL_RE.sub(" ", text)
-    text = _HTML_RE.sub(" ", text)
-    text = _MENTION_RE.sub(" ", text)
-    text = _SUBREDDIT_RE.sub(" ", text)
-    text = _SPECIAL_RE.sub(" ", text)
-    text = _WHITESPACE_RE.sub(" ", text).strip()
-    tokens = [t for t in text.split() if t not in _STOP_WORDS and len(t) > 1]
-    return " ".join(tokens)
 
 
 log = logging.getLogger("sentipulse.analyzer")
@@ -146,7 +117,7 @@ class InferenceEngine:
         results: list[PredictionResult] = []
 
         # Clean in bulk, track which indices are non-empty
-        cleaned: list[str] = [_clean(t) for t in texts]
+        cleaned: list[str] = [clean_text(t) for t in texts]
         valid_indices = [i for i, c in enumerate(cleaned) if c.strip()]
 
         if not valid_indices:

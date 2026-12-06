@@ -1,0 +1,62 @@
+{
+  "accuracy": 0.5293926070672529,
+  "macro_f1": 0.5269327257277089,
+  "per_class": {
+    "Negative": {
+      "precision": 0.46405131264916466,
+      "recall": 0.7832326283987915,
+      "f1": 0.5828025477707006,
+      "support": 3972
+    },
+    "Neutral": {
+      "precision": 0.6437426210153483,
+      "recall": 0.3674810446503791,
+      "f1": 0.4678751474847152,
+      "support": 5935
+    },
+    "Positive": {
+      "precision": 0.5525114155251142,
+      "recall": 0.5094736842105263,
+      "f1": 0.5301204819277109,
+      "support": 2375
+    }
+  },
+  "confusion_matrix": [
+    [
+      3111,
+      630,
+      231
+    ],
+    [
+      3005,
+      2181,
+      749
+    ],
+    [
+      588,
+      577,
+      1210
+    ]
+  ],
+  "class_order": [
+    "Negative",
+    "Neutral",
+    "Positive"
+  ],
+  "vader_baseline_macro_f1": 0.5261097997466564,
+  "datasets": [
+    "tweet_eval/sentiment"
+  ],
+  "n_train": 45615,
+  "n_val": 2000,
+  "n_test": 12282,
+  "n_features": 5000,
+  "epochs_run": 7,
+  "timestamp": "2026-12-06T11:15:11.033501+00:00",
+  "versions": {
+    "python": "3.14.6",
+    "tensorflow": "2.22.0",
+    "sklearn": "1.9.1",
+    "numpy": "2.4.6"
+  }
+}

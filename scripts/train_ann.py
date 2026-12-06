@@ -1,55 +1,64 @@
 """
 scripts/train_ann.py
 ====================
-SentiPulse — Reddit Scraper + Text Preprocessing + Keras ANN Trainer
-=====================================================================
+SentiPulse — Labeled Dataset Loader + Preprocessing + Keras ANN Trainer
+========================================================================
 
-Run this script ONCE to:
-  1. Scrape English posts/comments from configured subreddits via Reddit's
-     public JSON API (no OAuth required for read-only access to public subs).
-  2. Auto-label each text with a lexicon-based heuristic (VADER-style rules
-     using NLTK SentimentIntensityAnalyzer) to generate initial training labels
-     — removing the need for a hand-labelled dataset at bootstrap time.
-  3. Clean and tokenize text with NLTK + Regex.
-  4. Vectorize with TF-IDF and encode labels with LabelEncoder.
-  5. Train a lightweight 3-layer Dense ANN with Keras.
-  6. Save model artifacts to models/ so weekly_pipeline.py and analyzer.py
-     can load them for inference.
+Trains the 3-class sentiment ANN on labeled public datasets (default:
+Hugging Face `tweet_eval/sentiment`, optionally augmented with a balanced
+subsample of `yelp_review_full` on TRAIN only, or an offline `--csv` file).
+
+Key guarantees:
+  - Uses shared `backend.core.preprocessing.clean_text` (no duplicate logic)
+  - Fits TF-IDF vectorizer on TRAIN ONLY (zero data leakage)
+  - Uses a `keras.utils.Sequence` to densify one batch at a time
+  - Computes balanced class weights and evaluates on TEST exactly once
+  - Reports VADER macro-F1 on raw TEST texts purely as an external baseline
+  - Writes `models/metrics.json` and saves artifacts atomically
 
 Usage:
-    cd /path/to/SentiPulse
     python scripts/train_ann.py
-
-Requirements: all packages in requirements.txt must be installed.
+    python scripts/train_ann.py --epochs 5 --max-train 5000
+    python scripts/train_ann.py --extra-reviews --extra-n 20000
+    python scripts/train_ann.py --csv data/labeled.csv
 """
 from __future__ import annotations
 
-import re
-import sys
-import time
+import argparse
+import json
 import logging
+import os
+import random
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import joblib
 import nltk
 import numpy as np
 import pandas as pd
-import requests
-from nltk.corpus import stopwords
+import scipy.sparse as sp
+import sklearn
 from nltk.sentiment.vader import SentimentIntensityAnalyzer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+)
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
-from sklearn.feature_extraction.text import TfidfVectorizer
-from tqdm import tqdm
+from sklearn.utils.class_weight import compute_class_weight
 
-# ── Keras / TensorFlow ────────────────────────────────────────────────────────
-# Import keras from tensorflow to stay compatible with TF 2.x and TF 2.16+
+# ── Keras / TensorFlow (training-only) ────────────────────────────────────────
 try:
     import tensorflow as tf
     from tensorflow import keras
-    from tensorflow.keras import layers, callbacks  # type: ignore[attr-defined]
+    from tensorflow.keras import callbacks, layers  # type: ignore[attr-defined]
 except ImportError as exc:
-    sys.exit(f"TensorFlow is not installed. Run: pip install tensorflow\n{exc}")
+    sys.exit(f"TensorFlow is not installed. Run: pip install -r requirements-train.txt\n{exc}")
 
 # ── Project paths ─────────────────────────────────────────────────────────────
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,11 +67,9 @@ sys.path.insert(0, str(ROOT))
 from backend.core.config import (  # noqa: E402
     ANN_MODEL_PATH,
     LABEL_ENCODER_PATH,
-    REDDIT_POST_LIMIT,
-    REDDIT_SUBREDDITS,
-    REDDIT_USER_AGENT,
     TFIDF_VECTORIZER_PATH,
 )
+from backend.core.preprocessing import clean_text  # noqa: E402
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -72,237 +79,195 @@ logging.basicConfig(
 )
 log = logging.getLogger("sentipulse.train")
 
-# ── NLTK bootstrap (download once) ───────────────────────────────────────────
-for _resource in ("vader_lexicon", "stopwords", "punkt", "punkt_tab"):
-    nltk.download(_resource, quiet=True)
+SEED = 42
+_TWEET_EVAL_LABEL_MAP = {0: "Negative", 1: "Neutral", 2: "Positive"}
+_YELP_LABEL_MAP = {
+    0: "Negative",
+    1: "Negative",
+    2: "Neutral",
+    3: "Positive",
+    4: "Positive",
+}
 
-STOP_WORDS = set(stopwords.words("english"))
+
+def set_seeds(seed: int = SEED) -> None:
+    """Set deterministic seeds for Python, NumPy, and TensorFlow."""
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
 
 
 # =============================================================================
-# SECTION 1 — Reddit Scraper
+# SECTION 1 — Dataset Loading
 # =============================================================================
 
-def _reddit_headers() -> dict[str, str]:
-    """Return headers for Reddit's public JSON API."""
-    return {
-        "User-Agent": REDDIT_USER_AGENT,
-        "Accept": "application/json",
-    }
+def _balanced_subsample(
+    df: pd.DataFrame,
+    n_total: int,
+    seed: int = SEED,
+) -> pd.DataFrame:
+    """Return a class-balanced subsample of up to `n_total` rows."""
+    classes = sorted(df["label"].unique())
+    per_class = max(1, n_total // len(classes))
+    parts: list[pd.DataFrame] = []
+    for cls in classes:
+        cls_df = df[df["label"] == cls]
+        take = min(per_class, len(cls_df))
+        parts.append(cls_df.sample(n=take, random_state=seed))
+    return pd.concat(parts, ignore_index=True).sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
 
-def _fetch_subreddit_posts(subreddit: str, limit: int = 100) -> list[dict]:
+def load_training_data(
+    csv_path: Path | None = None,
+    extra_reviews: bool = False,
+    extra_n: int = 20_000,
+    max_train: int | None = None,
+    seed: int = SEED,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
     """
-    Fetch up to `limit` hot posts from a subreddit using Reddit's public
-    JSON endpoint.  Paginates using `after` tokens to exceed the 100-per-page
-    cap when limit > 100.
+    Load labeled train/val/test DataFrames with columns ['raw_text', 'label'].
 
-    Returns a list of dicts with keys: source_id, raw_text, source_channel.
+    Returns:
+        (train_df, val_df, test_df, dataset_names)
     """
-    base_url = f"https://www.reddit.com/r/{subreddit}/hot.json"
-    headers = _reddit_headers()
-    records: list[dict] = []
-    after: str | None = None
-    fetched = 0
-    page_size = min(limit, 100)  # Reddit caps at 100 per request
+    dataset_names: list[str] = []
 
-    log.info("Scraping r/%s (target=%d posts)…", subreddit, limit)
+    if csv_path is not None:
+        log.info("Loading offline CSV dataset from %s", csv_path)
+        df = pd.read_csv(csv_path)
+        if not {"text", "label"}.issubset(df.columns):
+            raise ValueError("CSV must contain 'text' and 'label' columns.")
+        df = df[["text", "label"]].rename(columns={"text": "raw_text"}).dropna()
+        df["raw_text"] = df["raw_text"].astype(str)
+        df["label"] = df["label"].astype(str)
 
-    while fetched < limit:
-        params: dict[str, str | int] = {"limit": page_size, "raw_json": 1}
-        if after:
-            params["after"] = after
+        train_df, temp_df = train_test_split(
+            df, test_size=0.30, random_state=seed, stratify=df["label"]
+        )
+        val_df, test_df = train_test_split(
+            temp_df, test_size=0.50, random_state=seed, stratify=temp_df["label"]
+        )
+        dataset_names.append(f"csv:{csv_path.name}")
+    else:
+        from datasets import load_dataset  # type: ignore
 
+        log.info("Loading Hugging Face dataset: tweet_eval / sentiment")
         try:
-            resp = requests.get(
-                base_url, headers=headers, params=params, timeout=15
-            )
-            resp.raise_for_status()
-        except requests.RequestException as exc:
-            log.warning("Request failed for r/%s: %s — skipping page.", subreddit, exc)
-            break
+            ds = load_dataset("tweet_eval", "sentiment")
+        except Exception as exc:
+            log.warning("tweet_eval failed (%s); retrying with cardiffnlp/tweet_eval", exc)
+            ds = load_dataset("cardiffnlp/tweet_eval", "sentiment")
+        dataset_names.append("tweet_eval/sentiment")
 
-        data = resp.json().get("data", {})
-        children = data.get("children", [])
-        if not children:
-            break
-
-        for child in children:
-            post = child.get("data", {})
-
-            # Build a composite text: title + selftext body (if any)
-            title = post.get("title", "").strip()
-            body = post.get("selftext", "").strip()
-            # Exclude deleted / removed / empty posts
-            if body in ("[deleted]", "[removed]", ""):
-                combined = title
-            else:
-                combined = f"{title}. {body}"
-
-            if not combined:
-                continue
-
-            records.append(
+        def _to_df(split_name: str) -> pd.DataFrame:
+            split = ds[split_name]
+            return pd.DataFrame(
                 {
-                    "source_id": post.get("name", ""),   # e.g. "t3_abc123"
-                    "raw_text": combined,
-                    "source_channel": subreddit,
+                    "raw_text": [str(t) for t in split["text"]],
+                    "label": [_TWEET_EVAL_LABEL_MAP[int(y)] for y in split["label"]],
                 }
             )
-            fetched += 1
-            if fetched >= limit:
-                break
 
-        after = data.get("after")
-        if not after:
-            break  # No more pages
+        train_df = _to_df("train")
+        val_df = _to_df("validation")
+        test_df = _to_df("test")
 
-        time.sleep(1.0)  # Be polite to Reddit's servers
+        if extra_reviews:
+            log.info(
+                "Loading yelp_review_full (balanced subsample=%d, TRAIN only)…",
+                extra_n,
+            )
+            try:
+                yelp_ds = load_dataset("yelp_review_full", split="train")
+            except Exception as exc:
+                log.warning("yelp_review_full failed (%s); retrying with Yelp/yelp_review_full", exc)
+                yelp_ds = load_dataset("Yelp/yelp_review_full", split="train")
+            yelp_df = pd.DataFrame(
+                {
+                    "raw_text": [str(t) for t in yelp_ds["text"]],
+                    "label": [_YELP_LABEL_MAP[int(y)] for y in yelp_ds["label"]],
+                }
+            )
+            yelp_sub = _balanced_subsample(yelp_df, n_total=extra_n, seed=seed)
+            train_df = pd.concat([train_df, yelp_sub], ignore_index=True)
+            train_df = train_df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+            dataset_names.append(f"yelp_review_full(n={len(yelp_sub)})")
 
-    log.info("  → Collected %d records from r/%s.", len(records), subreddit)
-    return records
+    if max_train is not None and max_train > 0 and len(train_df) > max_train:
+        log.info("Capping train split from %d to %d rows (--max-train)", len(train_df), max_train)
+        train_df = train_df.sample(n=max_train, random_state=seed).reset_index(drop=True)
 
-
-def scrape_reddit(subreddits: list[str], limit_per_sub: int) -> pd.DataFrame:
-    """Scrape multiple subreddits and return a deduplicated DataFrame."""
-    all_records: list[dict] = []
-    for sub in subreddits:
-        all_records.extend(_fetch_subreddit_posts(sub, limit_per_sub))
-
-    df = pd.DataFrame(all_records)
-    before = len(df)
-    df.drop_duplicates(subset="source_id", inplace=True)
-    df.reset_index(drop=True, inplace=True)
-    log.info(
-        "Total scraped: %d rows — %d duplicates removed → %d unique records.",
-        before,
-        before - len(df),
-        len(df),
-    )
-    return df
-
-
-# =============================================================================
-# SECTION 2 — Text Preprocessing
-# =============================================================================
-
-# Compiled patterns for speed
-_URL_RE = re.compile(r"https?://\S+|www\.\S+")
-_HTML_RE = re.compile(r"<[^>]+>")
-_MENTION_RE = re.compile(r"@\w+")
-_SUBREDDIT_RE = re.compile(r"r/\w+|u/\w+")
-_SPECIAL_RE = re.compile(r"[^a-zA-Z\s]")
-_WHITESPACE_RE = re.compile(r"\s{2,}")
-
-
-def clean_text(text: str) -> str:
-    """
-    Normalize raw Reddit text for TF-IDF vectorization:
-      1. Lowercase
-      2. Strip URLs, HTML tags, @mentions, r/ and u/ references
-      3. Remove non-alphabetic characters (keep spaces)
-      4. Tokenize, remove stopwords, re-join
-    Returns a single cleaned string.
-    """
-    text = text.lower()
-    text = _URL_RE.sub(" ", text)
-    text = _HTML_RE.sub(" ", text)
-    text = _MENTION_RE.sub(" ", text)
-    text = _SUBREDDIT_RE.sub(" ", text)
-    text = _SPECIAL_RE.sub(" ", text)
-    text = _WHITESPACE_RE.sub(" ", text).strip()
-
-    tokens = [t for t in text.split() if t not in STOP_WORDS and len(t) > 1]
-    return " ".join(tokens)
-
-
-def preprocess_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Add a cleaned_text column and drop rows that become empty after cleaning."""
-    log.info("Cleaning text for %d records…", len(df))
-    tqdm.pandas(desc="Cleaning")
-    df["cleaned_text"] = df["raw_text"].progress_apply(clean_text)
-    df = df[df["cleaned_text"].str.strip().astype(bool)].copy()
-    df.reset_index(drop=True, inplace=True)
-    log.info("  → %d records remain after cleaning.", len(df))
-    return df
-
-
-# =============================================================================
-# SECTION 3 — Heuristic Auto-Labelling (VADER)
-# =============================================================================
-
-_vader = SentimentIntensityAnalyzer()
-
-
-def auto_label(text: str) -> str:
-    """
-    Use NLTK VADER compound score to assign an initial training label.
-
-    Thresholds (industry-standard):
-      compound >= 0.05  → Positive
-      compound <= -0.05 → Negative
-      else              → Neutral
-    """
-    score = _vader.polarity_scores(text)["compound"]
-    if score >= 0.05:
-        return "Positive"
-    if score <= -0.05:
-        return "Negative"
-    return "Neutral"
-
-
-def label_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Add a sentiment_label column using VADER heuristic."""
-    log.info("Auto-labelling with VADER…")
-    tqdm.pandas(desc="Labelling")
-    df["sentiment_label"] = df["raw_text"].progress_apply(auto_label)
-
-    dist = df["sentiment_label"].value_counts().to_dict()
-    log.info("  → Label distribution: %s", dist)
-    return df
-
-
-# =============================================================================
-# SECTION 4 — TF-IDF Vectorization & Label Encoding
-# =============================================================================
-
-def build_features(
-    df: pd.DataFrame,
-    max_features: int = 10_000,
-    ngram_range: tuple[int, int] = (1, 2),
-) -> tuple[np.ndarray, np.ndarray, TfidfVectorizer, LabelEncoder]:
-    """
-    Fit a TF-IDF vectorizer and LabelEncoder on the training corpus.
-    Returns (X_sparse_matrix, y_encoded, fitted_vectorizer, fitted_encoder).
-    """
-    log.info(
-        "Fitting TF-IDF vectorizer (max_features=%d, ngrams=%s)…",
-        max_features,
-        ngram_range,
-    )
-    vectorizer = TfidfVectorizer(
-        max_features=max_features,
-        ngram_range=ngram_range,
-        sublinear_tf=True,       # Apply log(1 + tf) scaling
-        min_df=2,                # Ignore terms appearing in < 2 docs
-        strip_accents="unicode",
-        analyzer="word",
-    )
-    X = vectorizer.fit_transform(df["cleaned_text"]).toarray().astype(np.float32)
-
-    encoder = LabelEncoder()
-    y = encoder.fit_transform(df["sentiment_label"])
+    train_df = train_df.reset_index(drop=True)
+    val_df = val_df.reset_index(drop=True)
+    test_df = test_df.reset_index(drop=True)
 
     log.info(
-        "  → Feature matrix shape: %s | Classes: %s",
-        X.shape,
-        list(encoder.classes_),
+        "Loaded splits — train: %d | val: %d | test: %d | datasets: %s",
+        len(train_df),
+        len(val_df),
+        len(test_df),
+        dataset_names,
     )
-    return X, y, vectorizer, encoder
+    return train_df, val_df, test_df, dataset_names
+
+
+def _clean_split(df: pd.DataFrame, split_name: str) -> pd.DataFrame:
+    """Apply shared clean_text and drop rows that become empty."""
+    out = df.copy()
+    out["cleaned_text"] = [clean_text(t) for t in out["raw_text"]]
+    before = len(out)
+    out = out[out["cleaned_text"].str.strip().astype(bool)].reset_index(drop=True)
+    dropped = before - len(out)
+    if dropped > 0:
+        log.info("  %s: dropped %d empty rows after cleaning (%d remain)", split_name, dropped, len(out))
+    return out
+
 
 
 # =============================================================================
-# SECTION 5 — Keras ANN Definition & Training
+# SECTION 2 — Batch Sequence (avoids giant dense matrix)
+# =============================================================================
+
+class SparseTfidfSequence(keras.utils.Sequence):
+    """Yields dense float32 batches on the fly from a sparse CSR matrix."""
+
+    def __init__(
+        self,
+        X_sparse: sp.csr_matrix,
+        y: np.ndarray | None = None,
+        batch_size: int = 64,
+        shuffle: bool = False,
+        seed: int = SEED,
+    ) -> None:
+        super().__init__()
+        self.X_sparse = X_sparse
+        self.y = y
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self._rng = np.random.default_rng(seed)
+        self.indices = np.arange(X_sparse.shape[0])
+        if self.shuffle:
+            self._rng.shuffle(self.indices)
+
+    def __len__(self) -> int:
+        return int(np.ceil(self.X_sparse.shape[0] / self.batch_size))
+
+    def __getitem__(self, idx: int) -> Any:
+        start = idx * self.batch_size
+        end = min((idx + 1) * self.batch_size, self.X_sparse.shape[0])
+        batch_idx = self.indices[start:end]
+        X_batch = self.X_sparse[batch_idx].toarray().astype(np.float32)
+        if self.y is None:
+            return X_batch
+        return X_batch, self.y[batch_idx]
+
+    def on_epoch_end(self) -> None:
+        if self.shuffle:
+            self._rng.shuffle(self.indices)
+
+
+# =============================================================================
+# SECTION 3 — Keras ANN Definition
 # =============================================================================
 
 def build_ann(input_dim: int, num_classes: int) -> keras.Model:
@@ -310,17 +275,10 @@ def build_ann(input_dim: int, num_classes: int) -> keras.Model:
     Lightweight 3-layer Dense ANN for multi-class text sentiment:
 
     Architecture:
-      Input  → Dense(256, ReLU) → BatchNorm → Dropout(0.4)
-             → Dense(128, ReLU) → BatchNorm → Dropout(0.3)
-             → Dense(64,  ReLU) → Dropout(0.2)
-             → Dense(num_classes, Softmax)
-
-    Design rationale:
-      - BatchNormalization stabilizes training on sparse TF-IDF input.
-      - Progressive Dropout (0.4 → 0.3 → 0.2) prevents over-fitting on
-        heuristically labelled data.
-      - Softmax output gives calibrated per-class probabilities used for
-        the confidence score stored in sentiment_logs.
+      Input  -> Dense(256, ReLU) -> BatchNorm -> Dropout(0.4)
+             -> Dense(128, ReLU) -> BatchNorm -> Dropout(0.3)
+             -> Dense(64,  ReLU) -> Dropout(0.2)
+             -> Dense(num_classes, Softmax)
     """
     model = keras.Sequential(
         [
@@ -347,31 +305,127 @@ def build_ann(input_dim: int, num_classes: int) -> keras.Model:
     return model
 
 
-def train(
-    X: np.ndarray,
-    y: np.ndarray,
-    num_classes: int,
-    epochs: int = 30,
-    batch_size: int = 64,
-    validation_split: float = 0.15,
-) -> tuple[keras.Model, dict]:
-    """
-    Split data, train the ANN, and return the trained model + history dict.
+# =============================================================================
+# SECTION 4 — VADER Baseline (evaluation-only)
+# =============================================================================
 
-    Callbacks:
-      - EarlyStopping: stops training when val_loss stops improving for 5
-        consecutive epochs, then restores the best weights automatically.
-      - ReduceLROnPlateau: halves the learning rate when val_loss stagnates
-        for 3 epochs, allowing finer convergence.
-    """
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=validation_split, random_state=42, stratify=y
-    )
-    log.info(
-        "Train size: %d | Validation size: %d", len(X_train), len(X_val)
+def compute_vader_baseline(raw_texts: list[str], true_labels: list[str]) -> float:
+    """Compute VADER macro-F1 on raw test texts as an external baseline."""
+    nltk.download("vader_lexicon", quiet=True)
+    sia = SentimentIntensityAnalyzer()
+    preds: list[str] = []
+    for text in raw_texts:
+        score = sia.polarity_scores(text)["compound"]
+        if score >= 0.05:
+            preds.append("Positive")
+        elif score <= -0.05:
+            preds.append("Negative")
+        else:
+            preds.append("Neutral")
+    return float(f1_score(true_labels, preds, average="macro", zero_division=0))
+
+
+# =============================================================================
+# SECTION 5 — Atomic Artifact Persistence
+# =============================================================================
+
+def _atomic_save_keras(model: keras.Model, target_path: Path) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.stem}.tmp{target_path.suffix}")
+    model.save(str(tmp_path))
+    os.replace(tmp_path, target_path)
+
+
+def _atomic_save_joblib(obj: Any, target_path: Path) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.stem}.tmp{target_path.suffix}")
+    joblib.dump(obj, str(tmp_path))
+    os.replace(tmp_path, target_path)
+
+
+def _atomic_save_json(payload: dict[str, Any], target_path: Path) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.stem}.tmp{target_path.suffix}")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    os.replace(tmp_path, target_path)
+
+
+
+# =============================================================================
+# SECTION 6 — Main Training & Evaluation Flow
+# =============================================================================
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train SentiPulse Keras ANN")
+    parser.add_argument("--extra-reviews", action="store_true", help="Augment TRAIN with balanced yelp_review_full subsample")
+    parser.add_argument("--extra-n", type=int, default=20_000, help="Number of extra Yelp rows for TRAIN (default: 20000)")
+    parser.add_argument("--csv", type=Path, default=None, help="Offline CSV fallback (columns: text,label)")
+    parser.add_argument("--max-train", type=int, default=None, help="Cap training rows (for smoke runs)")
+    parser.add_argument("--epochs", type=int, default=30, help="Maximum training epochs (default: 30)")
+    parser.add_argument("--batch-size", type=int, default=64, help="Batch size (default: 64)")
+    parser.add_argument("--max-features", type=int, default=5000, help="TF-IDF max_features (default: 5000)")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    set_seeds(SEED)
+
+    log.info("=" * 60)
+    log.info("SentiPulse — ANN Training Pipeline")
+    log.info("=" * 60)
+
+    train_df, val_df, test_df, dataset_names = load_training_data(
+        csv_path=args.csv,
+        extra_reviews=args.extra_reviews,
+        extra_n=args.extra_n,
+        max_train=args.max_train,
+        seed=SEED,
     )
 
-    model = build_ann(input_dim=X_train.shape[1], num_classes=num_classes)
+    train_df = _clean_split(train_df, "train")
+    val_df = _clean_split(val_df, "validation")
+    test_df = _clean_split(test_df, "test")
+
+    # Fit TF-IDF on TRAIN ONLY
+    log.info("Fitting TF-IDF vectorizer on TRAIN only (max_features=%d)…", args.max_features)
+    vectorizer = TfidfVectorizer(
+        max_features=args.max_features,
+        ngram_range=(1, 2),
+        min_df=2,
+        sublinear_tf=True,
+        strip_accents="unicode",
+        analyzer="word",
+    )
+    X_train = vectorizer.fit_transform(train_df["cleaned_text"])
+    X_val = vectorizer.transform(val_df["cleaned_text"])
+    X_test = vectorizer.transform(test_df["cleaned_text"])
+
+    encoder = LabelEncoder()
+    y_train = encoder.fit_transform(train_df["label"])
+    y_val = encoder.transform(val_df["label"])
+    y_test = encoder.transform(test_df["label"])
+
+    classes = list(encoder.classes_)
+    num_classes = len(classes)
+    n_features = X_train.shape[1]
+    log.info("Features: %d | Classes: %s", n_features, classes)
+
+    # Balanced class weights
+    weights = compute_class_weight(
+        class_weight="balanced",
+        classes=np.unique(y_train),
+        y=y_train,
+    )
+    class_weight = {int(c): float(w) for c, w in zip(np.unique(y_train), weights)}
+    log.info("Class weights: %s", class_weight)
+
+    train_seq = SparseTfidfSequence(X_train, y_train, batch_size=args.batch_size, shuffle=True, seed=SEED)
+    val_seq = SparseTfidfSequence(X_val, y_val, batch_size=args.batch_size, shuffle=False, seed=SEED)
+    test_seq = SparseTfidfSequence(X_test, y=None, batch_size=args.batch_size, shuffle=False, seed=SEED)
+
+    model = build_ann(input_dim=n_features, num_classes=num_classes)
 
     early_stop = callbacks.EarlyStopping(
         monitor="val_loss",
@@ -387,98 +441,81 @@ def train(
         verbose=1,
     )
 
-    log.info("Starting ANN training (max %d epochs, batch=%d)…", epochs, batch_size)
+
     history = model.fit(
-        X_train,
-        y_train,
-        validation_data=(X_val, y_val),
-        epochs=epochs,
-        batch_size=batch_size,
+        train_seq,
+        validation_data=val_seq,
+        epochs=args.epochs,
+        class_weight=class_weight,
         callbacks=[early_stop, reduce_lr],
-        verbose=1,
+        verbose=2,
     )
 
-    # Final evaluation on validation set
-    val_loss, val_acc = model.evaluate(X_val, y_val, verbose=0)
+    # Evaluate on TEST exactly once
+    probs = model.predict(test_seq, verbose=0)
+    y_pred = np.argmax(probs, axis=1)
+
+    acc = float(accuracy_score(y_test, y_pred))
+    macro_f1 = float(f1_score(y_test, y_pred, average="macro", zero_division=0))
+    report = classification_report(
+        y_test,
+        y_pred,
+        output_dict=True,
+        target_names=classes,
+        zero_division=0,
+    )
+    per_class = {
+        cls: {
+            "precision": float(report[cls]["precision"]),
+            "recall": float(report[cls]["recall"]),
+            "f1": float(report[cls]["f1-score"]),
+            "support": int(report[cls]["support"]),
+        }
+        for cls in classes
+    }
+    cm = confusion_matrix(y_test, y_pred).tolist()
+
+    vader_f1 = compute_vader_baseline(
+        test_df["raw_text"].tolist(),
+        test_df["label"].tolist(),
+    )
+
+    metrics_payload: dict[str, Any] = {
+        "accuracy": acc,
+        "macro_f1": macro_f1,
+        "per_class": per_class,
+        "confusion_matrix": cm,
+        "class_order": classes,
+        "vader_baseline_macro_f1": vader_f1,
+        "datasets": dataset_names,
+        "n_train": int(len(train_df)),
+        "n_val": int(len(val_df)),
+        "n_test": int(len(test_df)),
+        "n_features": int(n_features),
+        "epochs_run": int(len(history.history.get("loss", []))),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "versions": {
+            "python": sys.version.split()[0],
+            "tensorflow": tf.__version__,
+            "sklearn": sklearn.__version__,
+            "numpy": np.__version__,
+        },
+    }
+
+    metrics_path = ROOT / "models" / "metrics.json"
+    _atomic_save_json(metrics_payload, metrics_path)
+    _atomic_save_keras(model, ANN_MODEL_PATH)
+    _atomic_save_joblib(vectorizer, TFIDF_VECTORIZER_PATH)
+    _atomic_save_joblib(encoder, LABEL_ENCODER_PATH)
+
     log.info(
-        "Training complete — val_loss: %.4f | val_accuracy: %.4f",
-        val_loss,
-        val_acc,
+        "Done — accuracy=%.4f | macro_f1=%.4f | vader_macro_f1=%.4f",
+        acc,
+        macro_f1,
+        vader_f1,
     )
-    return model, history.history
-
-
-# =============================================================================
-# SECTION 6 — Artifact Persistence
-# =============================================================================
-
-def save_artifacts(
-    model: keras.Model,
-    vectorizer: TfidfVectorizer,
-    encoder: LabelEncoder,
-) -> None:
-    """Save the trained model and scikit-learn artifacts to models/."""
-    models_dir = ANN_MODEL_PATH.parent
-    models_dir.mkdir(parents=True, exist_ok=True)
-
-    log.info("Saving Keras model → %s", ANN_MODEL_PATH)
-    model.save(str(ANN_MODEL_PATH))
-
-    log.info("Saving TF-IDF vectorizer → %s", TFIDF_VECTORIZER_PATH)
-    joblib.dump(vectorizer, str(TFIDF_VECTORIZER_PATH))
-
-    log.info("Saving LabelEncoder → %s", LABEL_ENCODER_PATH)
-    joblib.dump(encoder, str(LABEL_ENCODER_PATH))
-
-    log.info("All artifacts saved successfully.")
-
-
-# =============================================================================
-# SECTION 7 — Entry Point
-# =============================================================================
-
-def main() -> None:
-    log.info("=" * 60)
-    log.info("SentiPulse — ANN Training Pipeline")
-    log.info("=" * 60)
-
-    # Step 1: Scrape
-    df = scrape_reddit(REDDIT_SUBREDDITS, REDDIT_POST_LIMIT)
-    if len(df) < 50:
-        sys.exit(
-            f"Only {len(df)} records scraped — not enough to train a reliable model. "
-            "Increase REDDIT_POST_LIMIT or add more subreddits in .env."
-        )
-
-    # Step 2: Preprocess
-    df = preprocess_dataframe(df)
-
-    # Step 3: Auto-label
-    df = label_dataframe(df)
-
-    # Guard: ensure at least 2 classes exist for meaningful training
-    unique_labels = df["sentiment_label"].nunique()
-    if unique_labels < 2:
-        sys.exit(
-            "All scraped texts received the same label — dataset lacks diversity. "
-            "Try different subreddits or lower VADER thresholds."
-        )
-
-    # Step 4: Vectorize
-    X, y, vectorizer, encoder = build_features(df)
-
-    # Step 5: Train
-    num_classes = len(encoder.classes_)
-    model, _history = train(X, y, num_classes=num_classes)
-
-    # Step 6: Save
-    save_artifacts(model, vectorizer, encoder)
-
-    log.info("=" * 60)
-    log.info("Training complete. Artifacts are ready in models/")
-    log.info("Next step: run scripts/verify_model.py to sanity-check predictions.")
-    log.info("=" * 60)
 
 
 if __name__ == "__main__":
     main()
+

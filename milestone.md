@@ -154,12 +154,12 @@ Legend: **Goal** → **Prompt (paste into Cline, Plan mode)** → **Definition o
 
 ```
 TASK (Step 0 — dependency split). Plan first, wait for approval.
-Read @/requirements.txt and @/milestone.md (sections 2-5, audit A19).
+Read @/requirements.txt.
 
 1. Split dependencies into three files:
    - requirements.txt  = API/Vercel runtime ONLY: fastapi, uvicorn (local dev only, keep it but add a comment), pydantic, numpy, scikit-learn, joblib, supabase, google-genai, python-dotenv, httpx, tzdata. NO tensorflow, NO prefect, NO nltk, NO pandas.
    - requirements-pipeline.txt = "-r requirements.txt" + prefect, pandas, tqdm.
-   - requirements-train.txt   = "-r requirements-pipeline.txt" + tensorflow (CPU), datasets, matplotlib.
+   - requirements-train.txt   = "-r requirements-pipeline.txt" + tensorflow (CPU), datasets, matplotlib, nltk (VADER baseline, training-only).
 2. Do not pin versions from memory. For each package run `pip index versions <pkg>` (or `pip download --no-deps`) and pin to the latest stable version that is compatible with Python 3.10+ and with each other. Pin scikit-learn and numpy exactly (the vectorizer pickle must load identically in every environment). Add a comment above them saying so.
 3. Add to .gitignore: .venv/, __pycache__/, node_modules/, frontend/dist/, .env, models/*.keras. Do NOT ignore the other files in models/.
 4. Do not touch any source files.
@@ -191,7 +191,7 @@ Definition of done (run and report):
 
 ```
 TASK (Step 1 — ML foundation). Plan first; wait for my approval before editing.
-Context: @/milestone.md (sections 2-4) @/scripts/train_ann.py @/backend/core/analyzer.py @/scripts/verify_model.py @/backend/core/config.py
+Context: @/scripts/train_ann.py @/backend/core/analyzer.py @/scripts/verify_model.py @/backend/core/config.py
 
 Do these in order:
 
@@ -210,7 +210,7 @@ Do these in order:
    - Set seeds for random, numpy and tensorflow.
    - VADER is a BASELINE only: compute VADER macro-F1 on the same test texts (raw text) and report it next to the ANN. Never use VADER labels for training.
    - Write models/metrics.json: accuracy, macro_f1, per-class precision/recall/f1, confusion_matrix, vader_baseline_macro_f1, dataset names, n_train/n_val/n_test, n_features, class order, timestamp, versions of python/tensorflow/sklearn/numpy.
-   - Save sentipulse_ann.keras, tfidf_vectorizer.pkl, label_encoder.pkl atomically (write temp file, then os.replace).
+   - Save sentiment_ann.keras, tfidf_vectorizer.pkl, label_encoder.pkl atomically (write temp file, then os.replace).
    - Keep nltk only for vader_lexicon inside this script (training-only).
 
 4. Rewrite scripts/verify_model.py to use InferenceEngine from backend.core.analyzer (the real inference path). Include these negation probes and print label + confidence for each: "not good", "not bad at all", "this is not what I expected", "never works", "I love it", "it exists". Print a WARNING line if "not good" is predicted Positive.
@@ -249,7 +249,7 @@ Check Steam's terms/rate limits. If Steam is unsuitable, tell Claude and swap to
 
 ```
 TASK (Step 2 — data source + schema). Plan first.
-Context: @/milestone.md (D2, A6, A9, A13) @/backend/core/config.py @/sql/schema.sql @/.env.example
+Context: @/backend/core/config.py @/sql/schema.sql @/.env.example
 
 1. Create package backend/pipeline/sources/:
    - base.py: dataclass RawRecord(source_id: str, source: str, source_channel: str, raw_text: str, source_created_at: datetime (UTC, tz-aware), reference_label: str | None, meta: dict) and Protocol/ABC Source with fetch(since: datetime, limit: int) -> list[RawRecord].
@@ -286,9 +286,9 @@ Definition of done:
 
 ```
 TASK (Step 3 — slim inference). Plan first.
-Context: @/milestone.md (D4, A8, A19) @/backend/core/analyzer.py @/scripts/train_ann.py @/backend/core/config.py @/backend/core/schemas.py
+Context: @/backend/core/analyzer.py @/scripts/train_ann.py @/backend/core/config.py @/backend/core/schemas.py
 
-1. scripts/export_numpy.py: load models/sentipulse_ann.keras and write models/ann_weights.npz containing, per layer in order: Dense kernel+bias, BatchNormalization gamma, beta, moving_mean, moving_variance, epsilon, plus a "layout" array describing the sequence (dense_relu, batchnorm, dropout[skipped at inference], final_dense_softmax). Print file size.
+1. scripts/export_numpy.py: load models/sentiment_ann.keras and write models/ann_weights.npz containing, per layer in order: Dense kernel+bias, BatchNormalization gamma, beta, moving_mean, moving_variance, epsilon, plus a "layout" array describing the sequence (dense_relu, batchnorm, dropout[skipped at inference], final_dense_softmax). Print file size.
 2. backend/core/numpy_ann.py: class NumpyANN with from_npz(path) and predict_proba(X: np.ndarray) -> np.ndarray implementing the exact forward pass (Dense+ReLU -> BatchNorm inference -> ... -> Dense+softmax; numerically stable softmax; float32).
 3. analyzer.py: InferenceEngine loads ann_weights.npz + vectorizer + encoder via NumpyANN. REMOVE every tensorflow/keras import. Keep predict() signature and outputs identical. Add ANN_WEIGHTS_PATH to config.py (default models/ann_weights.npz) and make it independent of ANN_MODEL_PATH.
 4. scripts/check_parity.py: on 500 test texts compare NumpyANN probabilities with the Keras model (imports TF; script-only). Fail (exit 1) if max abs diff > 1e-4.
@@ -320,7 +320,7 @@ Definition of done:
 
 ```
 TASK (Step 4 — pipeline + clustering). Plan first.
-Context: @/milestone.md (D1, D7, D10, A2, A10-A14, A20) @/backend/pipeline/weekly_pipeline.py @/backend/core/analyzer.py @/backend/core/schemas.py @/scripts/run_pipeline_now.py @/backend/pipeline/sources/base.py @/sql/schema.sql
+Context: @/backend/pipeline/weekly_pipeline.py @/backend/core/analyzer.py @/backend/core/schemas.py @/scripts/run_pipeline_now.py @/backend/pipeline/sources/base.py @/sql/schema.sql
 
 1. backend/core/timeutils.py: get_week_start(now: datetime | None = None) -> date returning the Monday of the current week in Asia/Jakarta (use zoneinfo). Add tests/test_timeutils.py including the Sunday 23:30 UTC case (must return the NEXT day's Monday in WIB) and a Wednesday case.
 2. backend/pipeline/clustering.py: cluster_themes(texts: list[str], k_range=(3, 8), seed=42) -> ThemeResult. TF-IDF on the (already cleaned) texts, KMeans for each k in range, choose k by silhouette score; if fewer than 30 texts return a single theme. Each theme: cluster_id, label (top 4 terms joined with " / "), top_terms (list of 8), size, share (0-1), examples (2 raw texts closest to the centroid, truncated to 200 chars). Return per-text cluster ids as well. Add ThemeStat Pydantic model to backend/core/schemas.py (additive) and add `topics: list[ThemeStat] | None = None` to DashboardResponse (additive).
@@ -358,7 +358,7 @@ Definition of done:
 
 ```
 TASK (Step 5 — Langflow). Plan first.
-Context: @/milestone.md (A15) @/flows/sentipulse_langflow_component.py @/flows/langflow_client.py @/backend/core/analyzer.py @/backend/core/config.py @/.env.example
+Context: @/flows/sentipulse_langflow_component.py @/flows/langflow_client.py @/backend/core/analyzer.py @/backend/core/config.py @/.env.example
 
 1. Fix the custom component against the CURRENT Langflow custom component API (verify; do not guess). Likely fix: outputs must return Data(data={...}) or a Message instead of Data(value=...). Fix all three outputs. Delegate the Gemini call to GeminiAnalyzer from backend.core.analyzer when importable (document that Langflow must run in an environment with this repo on PYTHONPATH), keep the inline fallback.
 2. langflow_client.py: parse the corrected output structure; read the component id from LANGFLOW_COMPONENT_ID (no hardcoded "SentiPulseGeminiNode-1"); retries (3, exponential backoff) on 5xx/timeouts; accept themes in the payload.
@@ -382,7 +382,7 @@ Definition of done: pytest -q ; python -c "from flows.langflow_client import Lan
 
 ```
 TASK (Step 6 — API for Vercel). Plan first.
-Context: @/milestone.md (D4, D6, A16) @/backend/api/main.py @/backend/api/routes/playground.py @/backend/api/routes/dashboard.py @/backend/core/schemas.py @/backend/core/config.py
+Context: @/backend/api/main.py @/backend/api/routes/playground.py @/backend/api/routes/dashboard.py @/backend/core/schemas.py @/backend/core/config.py
 
 1. Handlers: change to plain `def` (FastAPI runs them in a threadpool) because they call blocking code. Create the Supabase client lazily (not at import time) so the app starts in tests.
 2. Lifespan: load InferenceEngine/GeminiAnalyzer lazily on first use with a module-level cache (serverless-friendly); /health reports model_loaded and gemini_configured (no secrets).
@@ -410,7 +410,7 @@ Existing and fine: `index.css` classes, `StatCard`, `SentimentChart`, `Executive
 
 ```
 TASK (Step 7 — frontend). Plan first. Only change what is listed.
-Context: @/milestone.md (A17) @/frontend/src/lib/api.js @/frontend/src/hooks/useDashboard.js @/frontend/src/hooks/usePlayground.js @/frontend/src/pages/DashboardPage.jsx @/frontend/src/pages/PlaygroundPage.jsx @/frontend/vite.config.js @/frontend/package.json
+Context: @/frontend/src/lib/api.js @/frontend/src/hooks/useDashboard.js @/frontend/src/hooks/usePlayground.js @/frontend/src/pages/DashboardPage.jsx @/frontend/src/pages/PlaygroundPage.jsx @/frontend/vite.config.js @/frontend/package.json
 
 1. api.js: normalize errors into Error objects with a readable message: if FastAPI `detail` is an array (422), join the `msg` fields; map 429 to "Too many requests - please wait a few minutes and try again."; map network failure to "Cannot reach the server." Add fetchHistory(limit=8). Keep BASE = import.meta.env.VITE_API_BASE_URL || '' (same-origin in production).
 2. vite.config.js: dev proxy for /dashboard, /playground and /health to http://localhost:8000 (verify/add).
@@ -435,7 +435,7 @@ Definition of done: cd frontend && npm run build ; npm run lint (if configured).
 
 ```
 TASK (Step 8 — scheduling and deploy). Plan first.
-Context: @/milestone.md (D5-D7, A18) @/prefect.yaml @/requirements-pipeline.txt @/backend/pipeline/weekly_pipeline.py @/.env.example
+Context: @/prefect.yaml @/requirements-pipeline.txt @/backend/pipeline/weekly_pipeline.py @/.env.example
 
 1. .github/workflows/weekly_pipeline.yml: schedule cron "0 23 * * 0" (UTC = Monday 06:00 WIB); workflow_dispatch with inputs source, limit, dry_run; Python 3.11 with pip cache; install requirements-pipeline.txt; run `python -m backend.pipeline.weekly_pipeline` with args from inputs; secrets mapped to env (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY, GEMINI_MODEL, STEAM_APPS, optional LANGFLOW_*); concurrency group; timeout-minutes 30; job must FAIL (red) on error or zero records. Add a final keep-alive step doing a trivial Supabase select. Add a comment that GitHub may delay scheduled runs by several minutes.
 2. prefect.yaml: change the cron to "0 6 * * 1" with timezone "Asia/Jakarta"; update description and parameters (source_name, source_channel_label, limit, dry_run); add a header comment that GitHub Actions is the primary scheduler and the Prefect deployment needs an always-on worker (optional, for demos).
@@ -460,7 +460,7 @@ Definition of done: yamllint/actionlint on the workflow if available; python -m 
 
 ```
 TASK (Step 9 — portfolio polish). Plan first.
-Context: @/milestone.md @/models/metrics.json @/DEPLOY.md
+Context: @/models/metrics.json @/DEPLOY.md
 
 1. README.md for a recruiter: one-paragraph pitch, live demo link placeholder, screenshot placeholders, Mermaid architecture diagram (from milestone.md section 2), tech stack table, "Why this project" (complements a GenAI receipt scanner by showing data engineering, a trained model with honest evaluation, unsupervised learning, orchestration, full-stack delivery), Model section filled from metrics.json (ANN vs VADER baseline, confusion matrix), Limitations (domain shift tweets->product feedback, weak neutral class, English only, serverless cold starts), Future work (multilingual, drift monitoring, transformer baseline, embeddings-based clustering).
 2. Quickstart with copy-paste commands: clone, venv, install, .env, run SQL migrations, train, export, pipeline dry-run, uvicorn, npm run dev.
@@ -481,8 +481,9 @@ Definition of done: make test ; make lint ; follow the README quickstart in a fr
 ## 7. Progress log (tick as you go)
 
 - [ ] Step 0 — setup (.clinerules, .clineignore, split requirements)
-- [ ] Step 1 — preprocessing + labeled training + metrics + verify
-  - Metrics recorded: macro-F1 = ____ | VADER baseline = ____ | accuracy = ____
+- [ ] Step 1 — preprocessing + labeled training + metrics + verify  (IN PROGRESS: preprocessing.py, analyzer import swap, verify_model.py done; train_ann.py cut off inside main() after ReduceLROnPlateau — finish fit/evaluate/metrics/save/entrypoint; then run DoD; confirm tests/test_preprocessing.py exists)
+  - Metrics recorded (full run, tweet_eval, 45,615 train / 12,282 test): macro-F1 = 0.527 | VADER baseline = 0.526 | accuracy = 0.529 | macro-recall = 0.553. Negative recall 0.78 (precision 0.46), Neutral recall 0.37 (3,005 of 5,935 Neutral predicted Negative), Positive recall 0.51. ANN ties VADER; Neutral->Negative bias comes from balanced class weights + train/test distribution shift (train 15% Negative, test 32%). Do NOT tune on the test set; decide on retraining after the Step 3 domain check.
+  - Still to do for Step 1: paste verify_model.py output, confirm tests/test_preprocessing.py exists and passes, commit (never models/*.keras).
 - [ ] Step 2 — source + schema migration (Steam endpoint verified locally)
 - [ ] Step 3 — numpy inference, parity OK, Gemini model valid, domain check = ____
 - [ ] Step 4 — pipeline rewrite + themes (idempotent run verified, week_start Monday WIB)
@@ -518,5 +519,16 @@ Files changed: ...
 4. **GitHub disables scheduled workflows after a long period without repo activity** — commit occasionally or re-enable; verify current policy.
 5. **Gemini model names/quotas** change; Step 3 checks the configured model, Step 8 uses secrets for `GEMINI_MODEL`.
 6. **Vercel Python size/duration limits** (500 MB, 300 s on Hobby as of the last check) — re-check at deploy time.
-7. **scikit-learn pickle compatibility** — identical sklearn/numpy versions in local, Actions and Vercel.
+7. **scikit-learn pickle compatibility** — identical sklearn/numpy versions in local, Actions and Vercel. Local training env is Python 3.14.6 / numpy 2.4.6 / sklearn 1.9.1 / TF 2.22.0: check that Vercel and GitHub Actions support that Python version; if not, retrain in a venv with a commonly supported version.
 8. **Domain shift** (tweets/Yelp → Steam text) — measured in Step 3, documented in README.
+
+---
+
+## 10. Token and quota tips (Cline + Gemini free tier)
+
+- Cline resends the **whole conversation** on every request. The free-tier limit is per minute (input tokens per model), so a long task hits it fast even when your prompt is short.
+- **Never `@`-mention `milestone.md` in a prompt**: it inlines the full file (~10k tokens) every time. Prompts are self-contained; `.clinerules` carries the standing rules.
+- **Start a new task per step, and split big steps** (e.g. 1a preprocessing, 1b train script, 1c verify/tests). Start a new task when the context bar passes roughly 50-60k tokens.
+- **Do not let Cline rewrite whole files.** Say "targeted edits only, no full-file rewrite" for any file over ~150 lines. Prefer several small modules over one 400-line script.
+- When the limit message appears: wait the seconds it states and press Retry, or switch to another Gemini model for mechanical work (limits are tracked per model), or enable billing on the API key for higher limits.
+- Keep Plan mode for design-heavy steps (2, 4, 6). For small, fully specified edits, go straight to Act.
