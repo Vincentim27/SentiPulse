@@ -1,8 +1,8 @@
 # SentiPulse — Milestone & Handoff
 
-Last updated: 2026-12-06 (Step 0 and Step 1 done)
+Last updated: 2026-12-07 (Steps 0, 1 and 2 done)
 
-**Current state / next action:** Steps 0-1 are finished and verified. Next is **Step 2** (data source + schema). Before prompting Cline for Step 2 the user must pick 1-3 Steam app IDs and run the `curl` test from the Step 2 section. Idea parked until after the Step 3 domain check: send low-confidence predictions (e.g. < 0.5) to Neutral, because the model is biased toward Negative.
+**Current state / next action:** Steps 0-2 are finished, verified and merged into `main`. Next is **Step 3** (slim numpy inference, Gemini client check, domain-shift check against Steam's thumbs). Prerequisites are already met: `STEAM_APPS="1091500:Cyberpunk_2077"` is in the local `.env`, the Supabase project `SentiPulse` exists with the final schema, and `models/sentiment_ann.keras` was trained locally with the same TF 2.22.0 that is installed, so loading it should work. Idea parked until after the Step 3 domain check: send low-confidence predictions (e.g. < 0.5) to Neutral, because the model is biased toward Negative.
 
 ---
 
@@ -240,6 +240,8 @@ Then run the full training: python scripts/train_ann.py   and show models/metric
 ---
 
 ### Step 2 — Data source + schema migration
+
+**STATUS: DONE (2026-12-07).** It was run as two Cline tasks: 2a (sources package, config, `check_source.py`) and 2b (SQL). The prompt below is kept as the original plan; see the Progress Log for what actually happened.
 
 **Goal:** replace Reddit with a pluggable source (default Steam reviews), add `since` window + timestamps, migrate DB.
 
@@ -486,14 +488,17 @@ Definition of done: make test ; make lint ; follow the README quickstart in a fr
 
 ## 7. Progress log (tick as you go)
 
-- [ ] Step 0 — setup (.clinerules, .clineignore, split requirements)
+- [x] Step 0 — DONE. setup (.clinerules, .clineignore, split requirements)
 - [x] Step 1 — DONE (2026-12-06). preprocessing.py, analyzer import swap, labeled training, metrics, verify_model, tests all green (pytest needed a `pytest.ini` at repo root with `pythonpath = .` and `testpaths = tests`).
   - Metrics (full run, tweet_eval, 45,615 train / 12,282 test): macro-F1 = 0.527 | VADER baseline = 0.526 | accuracy = 0.529 | macro-recall = 0.553. Negative recall 0.78 (precision 0.46), Neutral recall 0.37 (3,005 of 5,935 Neutral predicted Negative), Positive recall 0.51. ANN ties VADER; the Neutral->Negative bias comes from balanced class weights plus train/test distribution shift (train 15% Negative, test 32%). Do NOT tune on the test set; decide on retraining after the Step 3 domain check.
   - verify_model: negation works ("not good" Negative 0.87, "never works" Negative 0.80, "I love it" Positive 0.9985). Known weak spots for the README: "not bad at all" -> Negative (bag-of-words limit), "it exists" -> Negative (Neutral bias).
   - Local env: Python 3.14.6, TF 2.22.0, sklearn 1.9.1, numpy 2.4.6 (see risk 7 in section 9).
-- [ ] Step 2 — source + schema migration
-  - Pre-check DONE (2026-12-06): new GetAppReviews endpoint verified locally with APPID 1091500 (fresh English reviews, fields confirmed: review, voted_up, timestamp_created, recommendationid, playtime_at_review, weighted_vote_score as float). Use STEAM_APPS="1091500:<display name from its Steam store page>".
-- [ ] Step 3 — numpy inference, parity OK, Gemini model valid, domain check = ____
+- [x] Step 2 — DONE (2026-12-07), merged into `main` via branch `step-2`. Commits: `step 2a: pluggable steam source`, `step 2b: multi-source schema migration`.
+  - 2a result: `python scripts/check_source.py --since-days 7 --limit 50` -> HTTP 200, 50 records for `Cyberpunk_2077` (1091500), all UTC tz-aware, Positive 42 / Negative 8 (about 84% / 16%, so judge the Step 3 domain check by per-class recall, not overall accuracy). `get_source('steam')` works. Files: `backend/pipeline/sources/{__init__,base,steam,registry}.py`, `scripts/check_source.py`, config.py (SOURCE_NAME, STEAM_APPS + `parse_steam_apps()`, SOURCE_LOOKBACK_DAYS, SOURCE_LIMIT), `.env.example`.
+  - 2b result: new Supabase project `SentiPulse` (free org, Data API on, "Grant API access to new tables automatically" OFF, RLS auto-enable on). Fresh DB was built from `sql/schema.sql` alone (it already holds the final schema, including `GRANT SELECT, INSERT, UPDATE, DELETE` on both tables and `GRANT USAGE, SELECT ON ALL SEQUENCES` to `service_role` only). Verified in SQL Editor: 5 new columns present, `idx_sentiment_logs_week_start` present, RLS true on both tables, `002_multi_source.sql` re-run = Success (idempotent), `service_role` has full DML grants, `anon`/`authenticated` have no SELECT/INSERT/UPDATE/DELETE.
+  - End-to-end test: supabase-py with `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` from `.env` -> `select count` on `sentiment_logs` printed `0`.
+  - Pre-check DONE (2026-12-06): new GetAppReviews endpoint verified locally with APPID 1091500 (fresh English reviews, fields confirmed: review, voted_up, timestamp_created, recommendationid, playtime_at_review, weighted_vote_score as float). STEAM_APPS="1091500:Cyberpunk_2077" (display name chosen by the user; underscore avoids spaces).
+- [ ] Step 3 — numpy inference, parity OK, Gemini model valid, domain check = ____ (Steam sample is ~84% Positive: report per-class recall and Neutral share, not just accuracy)
 - [ ] Step 4 — pipeline rewrite + themes (idempotent run verified, week_start Monday WIB)
 - [ ] Step 5 — Langflow component/client/fallback, flow JSON exported
 - [ ] Step 6 — API hardened, rate limits, Vercel wiring
@@ -502,7 +507,10 @@ Definition of done: make test ; make lint ; follow the README quickstart in a fr
 - [ ] Step 9 — README, CI, demo
 
 Deviations / notes:
--
+- Step 2: new Supabase projects no longer auto-grant new tables to the API roles, so explicit `service_role` GRANTs were added to `sql/schema.sql`. `sql/002_multi_source.sql` has no grants; it is only for upgrading an old DB (not needed on this fresh project). If an old DB is ever upgraded with 002 alone, run the three GRANT lines from `schema.sql` too.
+- Step 2: `anon` and `authenticated` still hold the leftover default `REFERENCES, TRIGGER, TRUNCATE` (not usable through the Data API). Optional cleanup: `revoke all on table public.sentiment_logs, public.weekly_summaries from anon, authenticated;` (not confirmed as run).
+- Step 2: the `pg_constraint` listing for `sentiment_logs` was never seen in the editor (only the index list showed); optionally re-run it alone to confirm both `chk_sentiment_logs_*` constraints.
+- Env var names in `.env`: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (not `SUPABASE_SERVICE_KEY`). Running scripts from a heredoc needs `load_dotenv(".env")` with an explicit path.
 
 ---
 
