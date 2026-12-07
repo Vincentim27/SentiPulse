@@ -1,6 +1,8 @@
 # SentiPulse — Milestone & Handoff
 
-Last updated: 2026-12-05 (end of planning chat, before Step 0/1)
+Last updated: 2026-12-06 (Step 0 and Step 1 done)
+
+**Current state / next action:** Steps 0-1 are finished and verified. Next is **Step 2** (data source + schema). Before prompting Cline for Step 2 the user must pick 1-3 Steam app IDs and run the `curl` test from the Step 2 section. Idea parked until after the Step 3 domain check: send low-confidence predictions (e.g. < 0.5) to Neutral, because the model is biased toward Negative.
 
 ---
 
@@ -62,7 +64,7 @@ Gemini output contract (unchanged, `backend/core/schemas.py`): `what_is_good` (e
 | ID | Decision | Why |
 |----|----------|-----|
 | D1 | Task = **supervised classification** with labeled public data + **unsupervised theme clustering** of negative texts. VADER only as a baseline, never as training labels. | Model has softmax over 3 named classes → classification. K-Means on sentiment groups by topic, not polarity. Clustering is valuable for complaint themes and makes `priority` data-driven. |
-| D2 | **Reddit dropped.** Default weekly source = **Steam reviews** (public endpoint, no key, built-in thumbs-up/down label). Pluggable `Source` interface. Alternatives: Google Play reviews, Hacker News (Algolia), YouTube Data API. | Reddit `.json` returns 403 since 2026-05-30; no new API access since 2026-10-31; data API closing 2027 (secondary sources — verify). |
+| D2 | **Reddit dropped.** Default weekly source = **Steam reviews** via the NEW `IUserReviewsService/GetAppReviews` Web API (no key needed, lower shared rate limit; built-in thumbs-up/down label). The old `store.steampowered.com/appreviews/<appid>?json=1` endpoint was retired on 2026-10-22 and now 302-redirects to the store front page. Pluggable `Source` interface. Alternatives: Google Play reviews, Hacker News (Algolia), YouTube Data API. | Reddit `.json` returns 403 since 2026-05-30; no new API access since 2026-10-31; data API closing 2027 (secondary sources — verify). |
 | D3 | Training data = Hugging Face `tweet_eval/sentiment` (3-class) ± Yelp stars mapped to 3 classes. Domain shift is documented, measured against Steam's own thumbs label. | Real labels; avoids "model imitates VADER". |
 | D4 | Runtime inference = **numpy forward pass** from `.npz`. **No TensorFlow in API/pipeline.** scikit-learn vectorizer kept (pin versions). | TF is ~2 GB on Vercel (limit 500 MB for Python). Dense ANN is just matmuls. |
 | D5 | Scheduler = **GitHub Actions cron**. Prefect `@flow` runs inside the job (retries, logging). `prefect.yaml` optional. | Prefect process worker needs an always-on machine; none free. |
@@ -241,9 +243,13 @@ Then run the full training: python scripts/train_ann.py   and show models/metric
 
 **Goal:** replace Reddit with a pluggable source (default Steam reviews), add `since` window + timestamps, migrate DB.
 
-**Before prompting (you):** pick 1–3 Steam app IDs with many recent English reviews (game or app you like). Test the endpoint from your machine:
-`curl "https://store.steampowered.com/appreviews/<APPID>?json=1&filter=recent&language=english&num_per_page=5"`
-Check Steam's terms/rate limits. If Steam is unsuitable, tell Claude and swap to Google Play or Hacker News.
+**Before prompting (you):** pick 1–3 Steam app IDs with many recent English reviews (game or app you like). Test the endpoint from your machine (the OLD `/appreviews` URL no longer works — it returns HTTP 302 to the store front page):
+```bash
+curl -sS -G "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/" \
+  --data-urlencode 'input_json={"appid":<APPID>,"filter":1,"languages":["english"],"num_per_page":5,"cursor":"*","purchase_type":1}' \
+  | python3 -m json.tool | head -60
+```
+Expect a `reviews` list with `review`, `voted_up`, `timestamp_created`, `recommendationid`, plus a `cursor` (the payload may be wrapped in a top-level `response` object). There is no `success` field: check the HTTP status (429 = rate limited). Check Steam's terms. If Steam is unsuitable, tell Claude and swap to Google Play or Hacker News.
 
 **Prompt:**
 
@@ -253,7 +259,7 @@ Context: @/backend/core/config.py @/sql/schema.sql @/.env.example
 
 1. Create package backend/pipeline/sources/:
    - base.py: dataclass RawRecord(source_id: str, source: str, source_channel: str, raw_text: str, source_created_at: datetime (UTC, tz-aware), reference_label: str | None, meta: dict) and Protocol/ABC Source with fetch(since: datetime, limit: int) -> list[RawRecord].
-   - steam.py: SteamReviewsSource using httpx against https://store.steampowered.com/appreviews/{appid} with params json=1, filter=recent, language=english, num_per_page=100, purchase_type=all and cursor pagination. Stop when a review's timestamp_created < since or `limit` reached. source_id = f"steam_{recommendationid}". reference_label = "Positive" if voted_up else "Negative". Skip reviews shorter than 20 chars. Polite delay between pages, retries with exponential backoff, clear logging, never crash the whole run on one app failing.
+   - steam.py: SteamReviewsSource using httpx GET against https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/ . IMPORTANT: the old store.steampowered.com/appreviews endpoint is retired (302 to homepage); do not use it. Pass ONE query parameter `input_json` containing JSON: {"appid": <int>, "filter": 1 (Recent), "languages": ["english"], "num_per_page": 100, "cursor": "*" (then the `cursor` returned by the previous response; URL-encode it), "purchase_type": 1 (All)}. Unwrap the top-level `response` object if present. There is no `success` field: rely on the HTTP status and handle 429 with backoff. Verify the field names against https://partner.steamgames.com/doc/webapi/IUserReviewsService (fetch it) instead of guessing. Stop when a review's timestamp_created < since or `limit` reached. source_id = f"steam_{recommendationid}". reference_label = "Positive" if voted_up else "Negative". Strip whitespace (reviews contain \r\n) and skip reviews shorter than 10 chars (Steam reviews are often very short, e.g. "its just fun man"); store the text length in meta. Polite delay between pages, retries with exponential backoff, clear logging, never crash the whole run on one app failing.
    - registry.py: get_source(name: str) -> Source (only "steam" for now).
 2. config.py: add optional (no _require) SOURCE_NAME (default "steam"), STEAM_APPS (format "APPID:Display Name,APPID:Display Name"; empty by default), SOURCE_LOOKBACK_DAYS (default 7), SOURCE_LIMIT (default 500). Keep REDDIT_* variables but mark them deprecated in a comment; they must not be required anywhere.
 3. scripts/check_source.py: CLI (--source, --since-days, --limit) that fetches and prints 10 sample records plus counts per reference_label and per app.
@@ -323,7 +329,7 @@ TASK (Step 4 — pipeline + clustering). Plan first.
 Context: @/backend/pipeline/weekly_pipeline.py @/backend/core/analyzer.py @/backend/core/schemas.py @/scripts/run_pipeline_now.py @/backend/pipeline/sources/base.py @/sql/schema.sql
 
 1. backend/core/timeutils.py: get_week_start(now: datetime | None = None) -> date returning the Monday of the current week in Asia/Jakarta (use zoneinfo). Add tests/test_timeutils.py including the Sunday 23:30 UTC case (must return the NEXT day's Monday in WIB) and a Wednesday case.
-2. backend/pipeline/clustering.py: cluster_themes(texts: list[str], k_range=(3, 8), seed=42) -> ThemeResult. TF-IDF on the (already cleaned) texts, KMeans for each k in range, choose k by silhouette score; if fewer than 30 texts return a single theme. Each theme: cluster_id, label (top 4 terms joined with " / "), top_terms (list of 8), size, share (0-1), examples (2 raw texts closest to the centroid, truncated to 200 chars). Return per-text cluster ids as well. Add ThemeStat Pydantic model to backend/core/schemas.py (additive) and add `topics: list[ThemeStat] | None = None` to DashboardResponse (additive).
+2. backend/pipeline/clustering.py: cluster_themes(texts: list[str], k_range=(3, 8), seed=42) -> ThemeResult. TF-IDF on the (already cleaned) texts, KMeans for each k in range, choose k by silhouette score; if fewer than 30 texts return a single theme. Ignore texts with fewer than 4 cleaned tokens when clustering (too short to carry a theme). Each theme: cluster_id, label (top 4 terms joined with " / "), top_terms (list of 8), size, share (0-1), examples (2 raw texts closest to the centroid, truncated to 200 chars). Return per-text cluster ids as well. Add ThemeStat Pydantic model to backend/core/schemas.py (additive) and add `topics: list[ThemeStat] | None = None` to DashboardResponse (additive).
 3. Rewrite backend/pipeline/weekly_pipeline.py (keep the flow name and the Prefect @task/@flow structure):
    - Remove the importlib/train_ann hack completely. Use backend.core.preprocessing, backend.pipeline.sources.registry and backend.core.analyzer.
    - Tasks: fetch_source_task(source_name, since, limit) -> preprocess_task -> inference_task -> cluster_task (NEGATIVE texts only) -> upsert_logs_task (include source, source_channel, source_created_at, week_start, reference_label, cluster_id; on_conflict source_id; batches of 500) -> summarize_task (pass themes into the Gemini user message as extra context lines: theme label, share, one example) -> upsert_summary_task (counts, topics JSONB, source, gemini_summary).
@@ -481,10 +487,12 @@ Definition of done: make test ; make lint ; follow the README quickstart in a fr
 ## 7. Progress log (tick as you go)
 
 - [ ] Step 0 — setup (.clinerules, .clineignore, split requirements)
-- [ ] Step 1 — preprocessing + labeled training + metrics + verify  (IN PROGRESS: preprocessing.py, analyzer import swap, verify_model.py done; train_ann.py cut off inside main() after ReduceLROnPlateau — finish fit/evaluate/metrics/save/entrypoint; then run DoD; confirm tests/test_preprocessing.py exists)
-  - Metrics recorded (full run, tweet_eval, 45,615 train / 12,282 test): macro-F1 = 0.527 | VADER baseline = 0.526 | accuracy = 0.529 | macro-recall = 0.553. Negative recall 0.78 (precision 0.46), Neutral recall 0.37 (3,005 of 5,935 Neutral predicted Negative), Positive recall 0.51. ANN ties VADER; Neutral->Negative bias comes from balanced class weights + train/test distribution shift (train 15% Negative, test 32%). Do NOT tune on the test set; decide on retraining after the Step 3 domain check.
-  - Still to do for Step 1: paste verify_model.py output, confirm tests/test_preprocessing.py exists and passes, commit (never models/*.keras).
-- [ ] Step 2 — source + schema migration (Steam endpoint verified locally)
+- [x] Step 1 — DONE (2026-12-06). preprocessing.py, analyzer import swap, labeled training, metrics, verify_model, tests all green (pytest needed a `pytest.ini` at repo root with `pythonpath = .` and `testpaths = tests`).
+  - Metrics (full run, tweet_eval, 45,615 train / 12,282 test): macro-F1 = 0.527 | VADER baseline = 0.526 | accuracy = 0.529 | macro-recall = 0.553. Negative recall 0.78 (precision 0.46), Neutral recall 0.37 (3,005 of 5,935 Neutral predicted Negative), Positive recall 0.51. ANN ties VADER; the Neutral->Negative bias comes from balanced class weights plus train/test distribution shift (train 15% Negative, test 32%). Do NOT tune on the test set; decide on retraining after the Step 3 domain check.
+  - verify_model: negation works ("not good" Negative 0.87, "never works" Negative 0.80, "I love it" Positive 0.9985). Known weak spots for the README: "not bad at all" -> Negative (bag-of-words limit), "it exists" -> Negative (Neutral bias).
+  - Local env: Python 3.14.6, TF 2.22.0, sklearn 1.9.1, numpy 2.4.6 (see risk 7 in section 9).
+- [ ] Step 2 — source + schema migration
+  - Pre-check DONE (2026-12-06): new GetAppReviews endpoint verified locally with APPID 1091500 (fresh English reviews, fields confirmed: review, voted_up, timestamp_created, recommendationid, playtime_at_review, weighted_vote_score as float). Use STEAM_APPS="1091500:<display name from its Steam store page>".
 - [ ] Step 3 — numpy inference, parity OK, Gemini model valid, domain check = ____
 - [ ] Step 4 — pipeline rewrite + themes (idempotent run verified, week_start Monday WIB)
 - [ ] Step 5 — Langflow component/client/fallback, flow JSON exported
@@ -513,7 +521,7 @@ Files changed: ...
 
 ## 9. Open risks to verify (do not assume)
 
-1. **Steam endpoint** reachable and allowed (terms, rate limit) — check locally (Step 2) and from GitHub Actions (Step 8).
+1. **Steam GetAppReviews endpoint** (new, since 2026-10-22) reachable and allowed (terms; anonymous calls share a lower rate limit, HTTP 429 when exceeded; responses may be cached up to 10 minutes) — check locally (Step 2) and from GitHub Actions (Step 8).
 2. **Reddit facts** came from secondary sources; confirm on Reddit's official pages if you ever want to revisit it.
 3. **Supabase free projects can pause after about a week of inactivity** — the weekly job is borderline; the keep-alive step in Step 8 mitigates. Verify current policy.
 4. **GitHub disables scheduled workflows after a long period without repo activity** — commit occasionally or re-enable; verify current policy.

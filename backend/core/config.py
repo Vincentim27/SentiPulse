@@ -34,7 +34,7 @@ SUPABASE_SERVICE_ROLE_KEY: str = _require("SUPABASE_SERVICE_ROLE_KEY")
 GEMINI_API_KEY: str = _require("GEMINI_API_KEY")
 GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
-# ── Reddit Scraper ────────────────────────────────────────────────────────────
+# ── Reddit Scraper (deprecated) ───────────────────────────────────────────────
 REDDIT_CLIENT_ID: str = os.getenv("REDDIT_CLIENT_ID", "")
 REDDIT_CLIENT_SECRET: str = os.getenv("REDDIT_CLIENT_SECRET", "")
 REDDIT_USER_AGENT: str = os.getenv(
@@ -46,6 +46,36 @@ REDDIT_SUBREDDITS: list[str] = [
     if s.strip()
 ]
 REDDIT_POST_LIMIT: int = int(os.getenv("REDDIT_POST_LIMIT", "100"))
+
+# ── Data Source ───────────────────────────────────────────────────────────────
+SOURCE_NAME: str = os.getenv("SOURCE_NAME", "steam")
+STEAM_APPS: str = os.getenv("STEAM_APPS", "")
+SOURCE_LOOKBACK_DAYS: int = int(os.getenv("SOURCE_LOOKBACK_DAYS", "7"))
+SOURCE_LIMIT: int = int(os.getenv("SOURCE_LIMIT", "500"))
+
+
+def parse_steam_apps(raw: str | None = None) -> list[tuple[int, str]]:
+    """Parse 'APPID:Display Name,APPID:Display Name' into [(appid, name), ...]."""
+    import logging
+
+    logger = logging.getLogger(__name__)
+    value = STEAM_APPS if raw is None else raw
+    apps: list[tuple[int, str]] = []
+    for entry in value.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            logger.warning("Ignoring malformed STEAM_APPS entry (missing ':'): %r", item)
+            continue
+        appid_str, name = item.split(":", 1)
+        appid_str = appid_str.strip()
+        name = name.strip()
+        if not appid_str.isdigit() or not name:
+            logger.warning("Ignoring malformed STEAM_APPS entry: %r", item)
+            continue
+        apps.append((int(appid_str), name))
+    return apps
 
 # ── Model Artifacts ───────────────────────────────────────────────────────────
 ANN_MODEL_PATH: Path = _ROOT / os.getenv(
