@@ -33,22 +33,41 @@ CREATE TABLE IF NOT EXISTS public.sentiment_logs (
     -- ANN softmax confidence score for the predicted class (0.0 – 1.0)
     confidence      NUMERIC(5,4),
 
+    -- Optional ground-truth label from the source (e.g. Steam thumbs up/down)
+    reference_label TEXT,
+
+    -- Unsupervised complaint-theme cluster ID (NULL for non-negative or unassigned)
+    cluster_id      INT,
+
+    -- Business week Monday date (YYYY-MM-DD, Asia/Jakarta)
+    week_start      DATE,
+
     -- ISO-8601 UTC timestamp of the original post/comment
     source_created_at TIMESTAMPTZ,
 
     -- UTC timestamp when this row was inserted / last upserted
     inserted_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
+    -- Label validity checks
+    CONSTRAINT chk_sentiment_logs_sentiment_label
+        CHECK (sentiment_label IN ('Positive', 'Negative', 'Neutral')),
+
+    CONSTRAINT chk_sentiment_logs_reference_label
+        CHECK (reference_label IN ('Positive', 'Negative') OR reference_label IS NULL),
+
     -- Soft constraint: each source document is stored only once
     CONSTRAINT uq_sentiment_logs_source_id UNIQUE (source_id)
 );
 
--- Index for fast dashboard queries by recency and sentiment
+-- Index for fast dashboard queries by recency, sentiment, and week
 CREATE INDEX IF NOT EXISTS idx_sentiment_logs_inserted_at
     ON public.sentiment_logs (inserted_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_sentiment_logs_label
     ON public.sentiment_logs (sentiment_label);
+
+CREATE INDEX IF NOT EXISTS idx_sentiment_logs_week_start
+    ON public.sentiment_logs (week_start);
 
 -- ---------------------------------------------------------------------------
 -- 2. weekly_summaries
@@ -60,6 +79,9 @@ CREATE TABLE IF NOT EXISTS public.weekly_summaries (
 
     -- The Monday date this summary covers (YYYY-MM-DD, UTC)
     week_start      DATE        NOT NULL,
+
+    -- Source platform label (e.g. 'steam', 'reddit')
+    source          TEXT        NOT NULL DEFAULT 'steam',
 
     -- Source / subreddit label (allows multiple summaries per week if multi-sub)
     source_channel  TEXT        NOT NULL DEFAULT 'combined',
@@ -85,6 +107,9 @@ CREATE TABLE IF NOT EXISTS public.weekly_summaries (
     -- }
     gemini_summary  JSONB,
 
+    -- Clustered complaint themes extracted from negative feedback
+    topics          JSONB,
+
     -- UTC timestamp when the Prefect flow wrote this row
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
@@ -108,6 +133,9 @@ ALTER TABLE public.weekly_summaries  ENABLE ROW LEVEL SECURITY;
 -- Allow the authenticated service-role to do everything (Supabase default)
 -- No additional policies are needed for a backend-only Supabase setup.
 -- If you later add a Supabase JS client, add SELECT policies here.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.sentiment_logs TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.weekly_summaries TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
 -- ---------------------------------------------------------------------------
 -- 4. Verification helper — run after setup to confirm tables exist
